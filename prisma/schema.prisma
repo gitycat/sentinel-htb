@@ -1,0 +1,106 @@
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Ticker {
+  id                  String   @id @default(uuid())
+  symbol              String   @unique
+  name                String
+  sector              String
+  price               Float
+  change24h           Float
+  marketCap           Float
+  floatShares         Float
+  avgVolume           Float
+  currentVolume       Float
+  volumeSurgeRatio    Float
+  socialSpikePct      Float
+  shortInterestPct    Float
+  daysToCover         Float
+  borrowFeeRate       Float
+  utilizationRate     Float
+  botProbabilityScore Float
+  riskLevel           String   // CRITICAL, ELEVATED, MODERATE, LOW
+  flaggedReason       String
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  nodes               SocialNode[]
+  filings             Form4Filing[]
+  anomalies           VolumeAnomaly[]
+}
+
+model SocialNode {
+  id                 String   @id @default(uuid())
+  tickerSymbol       String
+  accountId          String   @unique
+  handle             String
+  creationDate       String
+  followers          Int
+  following          Int
+  entropyScore       Float    // Low entropy = canned / repetitive bot behavior
+  clusterType        String   // ORGANIC or BOT_SYNDICATE
+  isBotMaster        Boolean  @default(false)
+  coordinatedMsgHash String?
+  sampleMessage      String?
+  timestampBucket    String   // T-48h, T-24h, T-6h, T-0
+
+  ticker             Ticker   @relation(fields: [tickerSymbol], references: [symbol], onDelete: Cascade)
+}
+
+model SocialEdge {
+  id             String @id @default(uuid())
+  tickerSymbol   String
+  sourceNodeId   String
+  targetNodeId   String
+  weight         Float
+  syncLatencyMs  Int    // Synchronized latency between retweets/reposts
+}
+
+model Form4Filing {
+  id                   String   @id @default(uuid())
+  tickerSymbol         String
+  reportingOwner       String
+  officerTitle         String
+  isDirector           Boolean  @default(false)
+  isTenPercentOwner    Boolean  @default(false)
+  transactionDate      String
+  transactionCode      String   // S=Sale, P=Purchase, M=Option Exercise
+  shares               Float
+  pricePerShare        Float
+  totalValue           Float
+  sharesOwnedFollowing Float
+
+  ticker               Ticker   @relation(fields: [tickerSymbol], references: [symbol], onDelete: Cascade)
+}
+
+model VolumeAnomaly {
+  id                   String   @id @default(uuid())
+  tickerSymbol         String
+  timestamp            String
+  volume               Float
+  expectedVolume       Float
+  deviationMultiple    Float
+  priceDislocationPct  Float
+
+  ticker               Ticker   @relation(fields: [tickerSymbol], references: [symbol], onDelete: Cascade)
+}
+
+model WhistleblowerDossier {
+  id                 String   @id @default(uuid())
+  trackingNumber     String   @unique
+  tickerSymbol       String
+  targetEntity       String
+  submissionDate     String
+  narrativeSummary   String
+  allegedViolations  String   // JSON string of statutes: Section 9(a), Rule 10b-5, etc.
+  estimatedSanctions Float
+  estimatedBountyLow Float
+  estimatedBountyHigh Float
+  createdAt          DateTime @default(now())
+}
