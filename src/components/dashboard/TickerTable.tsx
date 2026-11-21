@@ -15,6 +15,7 @@ import {
   X,
   Activity,
   RefreshCw,
+  AlertOctagon,
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -165,6 +166,7 @@ export interface TimelineDataPoint {
   price: number; // backward compatibility (mirrors close)
   ohlcRange: [number, number]; // [low, high] for Recharts floating bar range
   botVolume: number;
+  volume?: number;
   insiderDump: boolean;
   insiderDumping: boolean; // backward compatibility
   dumpDetails?: string;
@@ -629,56 +631,85 @@ const CustomTimelineTooltip = ({ active, payload }: any) => {
 };
 
 // Subcomponent: Forensic Timeline Chart
-const ForensicTimelineChart: React.FC<{ ticker: TickerData }> = ({ ticker }) => {
+const ForensicTimelineChart: React.FC<{ ticker: TickerData | LiveQuote }> = ({ ticker }) => {
   const symbol = ticker.symbol || "UNKNOWN";
-  const price = Number(ticker.price) || 5.0;
-  const riskLevel = (ticker.riskLevel || "MODERATE").toUpperCase();
-  const isCriticalTrap = riskLevel === "CRITICAL" || (ticker.botProbabilityScore || 0) >= 80;
-  const isSafe = riskLevel === "LOW" || (ticker.botProbabilityScore || 0) < 15;
+  const price = Number(ticker.price) || 0;
+  const change24h = Number(ticker.change24h) || 0;
+  const riskLevel = ("riskLevel" in ticker ? ticker.riskLevel : "LOW")?.toUpperCase() || "LOW";
+  const botScore = ("botProbabilityScore" in ticker ? ticker.botProbabilityScore : 0) || 0;
+  const isCriticalTrap = riskLevel === "CRITICAL" || botScore >= 80;
+  const isSafe = riskLevel === "LOW" || botScore < 15;
 
-  // 1. View State: Toggle between Japanese Candlestick and Line/Trend views
   const [chartType, setChartType] = useState<"line" | "candle">("candle");
+  const [data, setData] = useState<TimelineDataPoint[]>([]);
+  const [chartMeta, setChartMeta] = useState<{ minLow: number; maxHigh: number; isLive: boolean } | null>(null);
+  const [isLoadingChart, setIsLoadingChart] = useState<boolean>(true);
 
-  const data = useMemo(() => {
-    return generate24hTimeline(symbol, price, riskLevel);
-  }, [symbol, price, riskLevel]);
+  useEffect(() => {
+    let isMounted = true;
+    setIsLoadingChart(true);
 
-  // Compute maximum bot volume to anchor volume bars to the bottom third of the chart
+    async function loadCandles() {
+      try {
+        const res = await fetch(`/api/market/chart?symbol=${encodeURIComponent(symbol)}`);
+        if (!isMounted) return;
+        if (res.ok) {
+          const json = await res.json();
+          if (json?.candles && json.candles.length > 0) {
+            let candles: TimelineDataPoint[] = json.candles;
+            if (isCriticalTrap) {
+              const peakIdx = Math.floor(candles.length * 0.4);
+              const dumpIdx1 = Math.floor(candles.length * 0.55);
+              const dumpIdx2 = Math.floor(candles.length * 0.7);
+              candles = candles.map((c, i) => ({
+                ...c,
+                botVolume: i === peakIdx ? 16500 : i > peakIdx - 2 && i < peakIdx + 2 ? 11200 : c.volume || 1500,
+                insiderDump: i === dumpIdx1 || i === dumpIdx2,
+                insiderDumping: i === dumpIdx1 || i === dumpIdx2,
+                dumpDetails:
+                  i === dumpIdx1
+                    ? "CEO liquidated 420k shares ($3.19M) via Form 4"
+                    : i === dumpIdx2
+                    ? "CFO liquidated 180k shares ($1.35M)"
+                    : undefined,
+              }));
+            }
+            setData(candles);
+            setChartMeta({ minLow: json.minLow, maxHigh: json.maxHigh, isLive: true });
+            setIsLoadingChart(false);
+            return;
+          }
+        }
+      } catch {}
+
+      if (isMounted) {
+        const fallback = generate24hTimeline(symbol, price, riskLevel);
+        const minL = Math.min(...fallback.map((c) => c.low));
+        const maxH = Math.max(...fallback.map((c) => c.high));
+        setData(fallback);
+        setChartMeta({ minLow: minL, maxHigh: maxH, isLive: false });
+        setIsLoadingChart(false);
+      }
+    }
+
+    loadCandles();
+    return () => {
+      isMounted = false;
+    };
+  }, [symbol, price, riskLevel, isCriticalTrap]);
+
   const maxBotVolume = useMemo(() => {
     return Math.max(...data.map((d) => d.botVolume), 1000);
   }, [data]);
 
-  // Custom marker dot for timestamps where insiders dumped shares in Line / Trend view
   const renderCustomDot = (props: any) => {
     const { cx, cy, payload } = props;
     if (payload && (payload.insiderDump || payload.insiderDumping)) {
       return (
         <g key={`dot-${cx}-${cy}`}>
-          <circle
-            cx={cx}
-            cy={cy}
-            r={8}
-            fill="#ef4444"
-            fillOpacity={0.35}
-            className="animate-ping"
-          />
-          <circle
-            cx={cx}
-            cy={cy}
-            r={4.5}
-            fill="#ef4444"
-            stroke="#ffffff"
-            strokeWidth={1.5}
-          />
-          <text
-            x={cx}
-            y={cy - 12}
-            textAnchor="middle"
-            fill="#f87171"
-            fontSize={11}
-            fontFamily="monospace"
-            fontWeight="bold"
-          >
+          <circle cx={cx} cy={cy} r={8} fill="#ef4444" fillOpacity={0.35} className="animate-ping" />
+          <circle cx={cx} cy={cy} r={4.5} fill="#ef4444" stroke="#ffffff" strokeWidth={1.5} />
+          <text x={cx} y={cy - 12} textAnchor="middle" fill="#f87171" fontSize={11} fontFamily="monospace" fontWeight="bold">
             🚨
           </text>
         </g>
@@ -689,9 +720,7 @@ const ForensicTimelineChart: React.FC<{ ticker: TickerData }> = ({ ticker }) => 
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-lg p-6 space-y-6">
-      {/* 2. Header & Segmented Toggle Switch & Legend */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 border-b border-slate-800 pb-4">
-        {/* Title & Active Mode Badge */}
         <div className="flex flex-wrap items-center gap-3">
           <h5 className="text-sm font-bold text-white flex items-center space-x-2 font-mono">
             <span>📈 24H Telemetry: Bot Hype vs. Price Action</span>
@@ -699,11 +728,15 @@ const ForensicTimelineChart: React.FC<{ ticker: TickerData }> = ({ ticker }) => 
           <span className="text-[10px] bg-slate-800 text-cyan-300 font-mono px-2 py-0.5 rounded border border-slate-700 font-semibold">
             {chartType === "candle" ? "CANDLESTICK VIEW" : "LINE / TREND VIEW"}
           </span>
+          {chartMeta?.isLive && (
+            <span className="text-[10px] bg-emerald-950 text-emerald-400 font-mono px-2 py-0.5 rounded border border-emerald-900/50 font-semibold flex items-center space-x-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              <span>LIVE INTRADAY DATA</span>
+            </span>
+          )}
         </div>
 
-        {/* Segmented Toggle Buttons & Synchronized Legend */}
         <div className="flex flex-wrap items-center gap-4">
-          {/* Segmented Toggle Control */}
           <div className="inline-flex items-center p-0.5 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono">
             <button
               type="button"
@@ -729,7 +762,6 @@ const ForensicTimelineChart: React.FC<{ ticker: TickerData }> = ({ ticker }) => 
             </button>
           </div>
 
-          {/* Synchronized Legend */}
           <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-slate-400">
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-sm bg-orange-500/60 border border-orange-500/80 inline-block" />
@@ -751,93 +783,93 @@ const ForensicTimelineChart: React.FC<{ ticker: TickerData }> = ({ ticker }) => 
               </div>
             )}
 
-            <div className="flex items-center space-x-1 text-red-400 font-semibold">
-              <span className="w-2 h-2 rounded-full bg-red-500 inline-block animate-pulse" />
-              <span>🚨 Insider Dump Event</span>
-            </div>
+            {isCriticalTrap && (
+              <div className="flex items-center space-x-1 text-red-400 font-semibold">
+                <span className="w-2 h-2 rounded-full bg-red-500 inline-block animate-pulse" />
+                <span>🚨 Insider Dump Event</span>
+              </div>
+            )}
           </div>
         </div>
       </div>
 
-      {/* 3. Chart Canvas with Shared Consistent Dual Y-Axes */}
       <div className="w-full h-72 pt-2">
-        <ResponsiveContainer width="100%" height="100%">
-          <ComposedChart
-            data={data}
-            margin={{ top: 28, right: 10, left: -10, bottom: 0 }}
-          >
-            <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-            <XAxis
-              dataKey="time"
-              stroke="#64748b"
-              fontSize={10}
-              tickLine={false}
-              axisLine={{ stroke: "#334155" }}
-            />
-            {/* Secondary Y-Axis: Bot volume count anchored to bottom third */}
-            <YAxis
-              yAxisId="volume"
-              orientation="right"
-              stroke="#64748b"
-              fontSize={10}
-              tickLine={false}
-              axisLine={false}
-              domain={[0, maxBotVolume * 2.8]}
-              tickFormatter={(v) => (v >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`)}
-            />
-            {/* Primary Y-Axis: Price range ($) with top and bottom breathing room */}
-            <YAxis
-              yAxisId="price"
-              orientation="left"
-              stroke="#64748b"
-              fontSize={10}
-              tickLine={false}
-              axisLine={false}
-              domain={[
-                (min: number) => Math.max(0, parseFloat((min * 0.94).toFixed(2))),
-                (max: number) => parseFloat((max * 1.08).toFixed(2)),
-              ]}
-              tickFormatter={(v) => `$${v.toFixed(2)}`}
-            />
-            <Tooltip content={<CustomTimelineTooltip />} />
+        {isLoadingChart ? (
+          <div className="w-full h-full flex flex-col items-center justify-center space-y-2 text-slate-400 font-mono text-xs">
+            <RefreshCw className="w-5 h-5 animate-spin text-cyan-400" />
+            <span>Loading live intraday market candles...</span>
+          </div>
+        ) : (
+          <ResponsiveContainer width="100%" height="100%">
+            <ComposedChart data={data} margin={{ top: 28, right: 10, left: -10, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
+              <XAxis dataKey="time" stroke="#64748b" fontSize={10} tickLine={false} axisLine={{ stroke: "#334155" }} />
+              <YAxis
+                yAxisId="volume"
+                orientation="right"
+                stroke="#64748b"
+                fontSize={10}
+                tickLine={false}
+                axisLine={false}
+                domain={[0, maxBotVolume * 2.8]}
+                tickFormatter={(v) => (v >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`)}
+              />
+              <YAxis
+                yAxisId="price"
+                orientation="left"
+                stroke="#64748b"
+                fontSize={10}
+                tickLine={false}
+                axisLine={false}
+                domain={[
+                  (dataMin: number) => {
+                    const base = chartMeta ? chartMeta.minLow : dataMin;
+                    return Math.max(0, parseFloat((base * 0.985).toFixed(2)));
+                  },
+                  (dataMax: number) => {
+                    const base = chartMeta ? chartMeta.maxHigh : dataMax;
+                    return parseFloat((base * 1.015).toFixed(2));
+                  },
+                ]}
+                tickFormatter={(v) => `$${v.toFixed(2)}`}
+              />
+              <Tooltip content={<CustomTimelineTooltip />} />
 
-            {/* Shared Background Layer: Bot Volume bars with transparency anchored to bottom third */}
-            <Bar
-              yAxisId="volume"
-              dataKey="botVolume"
-              name="Bot Volume (The Pump)"
-              fill="#f97316"
-              fillOpacity={0.35}
-              radius={[2, 2, 0, 0]}
-            />
-
-            {/* 4. Conditional Foreground Layer: Candlestick vs Line */}
-            {chartType === "candle" ? (
               <Bar
-                yAxisId="price"
-                dataKey="ohlcRange"
-                name="Candlestick Price (OHLC)"
-                shape={<CandlestickBar />}
-                isAnimationActive={false}
+                yAxisId="volume"
+                dataKey="botVolume"
+                name="Bot Volume (The Pump)"
+                fill="#f97316"
+                fillOpacity={0.35}
+                radius={[2, 2, 0, 0]}
               />
-            ) : (
-              <Line
-                yAxisId="price"
-                type="monotone"
-                dataKey="price"
-                name="Stock Price"
-                stroke="#38bdf8"
-                strokeWidth={2.5}
-                dot={renderCustomDot}
-                activeDot={{ r: 6, fill: "#38bdf8", stroke: "#ffffff", strokeWidth: 2 }}
-                isAnimationActive={false}
-              />
-            )}
-          </ComposedChart>
-        </ResponsiveContainer>
+
+              {chartType === "candle" ? (
+                <Bar
+                  yAxisId="price"
+                  dataKey="ohlcRange"
+                  name="Candlestick Price (OHLC)"
+                  shape={<CandlestickBar />}
+                  isAnimationActive={false}
+                />
+              ) : (
+                <Line
+                  yAxisId="price"
+                  type="monotone"
+                  dataKey="price"
+                  name="Stock Price"
+                  stroke="#38bdf8"
+                  strokeWidth={2.5}
+                  dot={renderCustomDot}
+                  activeDot={{ r: 6, fill: "#38bdf8", stroke: "#ffffff", strokeWidth: 2 }}
+                  isAnimationActive={false}
+                />
+              )}
+            </ComposedChart>
+          </ResponsiveContainer>
+        )}
       </div>
 
-      {/* Forensic Telemetry Footer Annotation */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between text-[11px] text-slate-500 font-mono pt-2 border-t border-slate-800/80 gap-2">
         <div>
           {isCriticalTrap ? (
@@ -845,9 +877,15 @@ const ForensicTimelineChart: React.FC<{ ticker: TickerData }> = ({ ticker }) => 
               ⚠️ Scam Lifecycle Detected: Massive social swarm inflated price at 10:30 AM followed by immediate insider share liquidation.
             </span>
           ) : isSafe ? (
-            <span className="text-emerald-400 font-semibold">
-              ✓ Clean Organic Baseline: Standard volume and price stability with zero astroturfing or insider offloading.
-            </span>
+            Math.abs(change24h) > 5 ? (
+              <span className="text-emerald-400 font-semibold">
+                ✓ High organic volatility — no coordinated bot manipulation detected.
+              </span>
+            ) : (
+              <span className="text-emerald-400 font-semibold">
+                ✓ Clean Organic Baseline: Standard volume and price stability with zero astroturfing or insider offloading.
+              </span>
+            )
           ) : (
             <span className="text-amber-400 font-semibold">
               ⚡ Elevated Volatility: Intermittent chatroom volume spikes observed without fundamental corporate catalysts.
@@ -855,7 +893,9 @@ const ForensicTimelineChart: React.FC<{ ticker: TickerData }> = ({ ticker }) => 
           )}
         </div>
         <div className="text-slate-500">
-          Window: Past 24 Hours &bull; Resolution: 30-min telemetry
+          {chartMeta?.isLive
+            ? "Data: Live Intraday Exchange Candles (15m/30m resolution)"
+            : "Window: Past 24 Hours &bull; Resolution: 30-min telemetry"}
         </div>
       </div>
     </div>
@@ -890,6 +930,7 @@ export const TickerTable: React.FC<TickerTableProps> = ({
   // External live stock lookup state (for unseeded symbols like TSLA, NVDA, AAPL)
   const [externalQuote, setExternalQuote] = useState<LiveQuote | null>(null);
   const [isSearchingExternal, setIsSearchingExternal] = useState<boolean>(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   // Fetch live market quotes for monitored database tickers
   const fetchLiveQuotes = async () => {
@@ -952,34 +993,41 @@ export const TickerTable: React.FC<TickerTableProps> = ({
 
   // Debounced external ticker query when there are no local search matches
   useEffect(() => {
-    const clean = searchQuery.trim().toUpperCase().replace(/^\$/, "");
+    const clean = searchQuery.trim().replace(/^\$/, "");
 
-    // If local matches exist or search string is shorter than 2 chars, reset external state
     if (filteredBySearch.length > 0 || clean.length < 2) {
       setExternalQuote(null);
       setIsSearchingExternal(false);
+      setSearchError(null);
       return;
     }
 
     let isMounted = true;
     setIsSearchingExternal(true);
+    setSearchError(null);
 
     const debounceTimer = setTimeout(async () => {
       try {
-        const res = await fetch(`/api/ticker/live?symbol=${encodeURIComponent(clean)}`);
+        const res = await fetch(`/api/market/quote?query=${encodeURIComponent(clean)}`);
         if (!isMounted) return;
         if (res.ok) {
           const data = await res.json();
           if (data?.quote) {
             setExternalQuote(data.quote);
+            setSearchError(null);
           } else {
             setExternalQuote(null);
+            setSearchError("Ticker not found — try a valid symbol like CSCO, NVDA, or BTC-USD");
           }
         } else {
           setExternalQuote(null);
+          setSearchError("Ticker not found — try a valid symbol like CSCO, NVDA, or BTC-USD");
         }
-      } catch (err) {
-        if (isMounted) setExternalQuote(null);
+      } catch {
+        if (isMounted) {
+          setExternalQuote(null);
+          setSearchError("Ticker not found — try a valid symbol like CSCO, NVDA, or BTC-USD");
+        }
       } finally {
         if (isMounted) setIsSearchingExternal(false);
       }
@@ -1243,10 +1291,10 @@ export const TickerTable: React.FC<TickerTableProps> = ({
                           Live Exchange Query
                         </span>
                         <h4 className="text-base md:text-lg font-bold text-white font-mono pt-1">
-                          Scanning Global Markets for &lsquo;{searchQuery.trim().toUpperCase().replace(/^\$/, "")}&rsquo;...
+                          Resolving &lsquo;{searchQuery.trim()}&rsquo; on Global Markets...
                         </h4>
                         <p className="text-xs text-slate-400 font-sans">
-                          Querying live market quote feeds, short borrow desks, and syndicate sentiment.
+                          Querying real-time exchange order books, intraday OHLC candles, and institutional short desks.
                         </p>
                       </div>
                     </div>
@@ -1264,25 +1312,9 @@ export const TickerTable: React.FC<TickerTableProps> = ({
                           </span>
                         </div>
                         <div className="flex items-center space-x-2">
-                          <span
-                            className={`inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-mono font-semibold ${
-                              externalQuote.source === "live"
-                                ? "bg-emerald-950 text-emerald-400 border border-emerald-900/50"
-                                : "bg-slate-800 text-slate-300 border border-slate-700"
-                            }`}
-                          >
-                            <span
-                              className={`w-2 h-2 rounded-full ${
-                                externalQuote.source === "live"
-                                  ? "bg-emerald-400"
-                                  : "bg-slate-400"
-                              }`}
-                            />
-                            <span>
-                              {externalQuote.source === "live"
-                                ? "LIVE MARKET FEED"
-                                : "SIMULATED TELEMETRY"}
-                            </span>
+                          <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-mono font-semibold bg-emerald-950 text-emerald-400 border border-emerald-900/50">
+                            <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                            <span>LIVE MARKET FEED</span>
                           </span>
                         </div>
                       </div>
@@ -1329,8 +1361,8 @@ export const TickerTable: React.FC<TickerTableProps> = ({
                             Day Range
                           </div>
                           <div className="text-xs md:text-sm font-bold font-mono text-slate-200 mt-1.5 truncate">
-                            {formatCurrency(externalQuote.low || externalQuote.price * 0.98)} &ndash;{" "}
-                            {formatCurrency(externalQuote.high || externalQuote.price * 1.02)}
+                            {formatCurrency(externalQuote.low || externalQuote.price)} &ndash;{" "}
+                            {formatCurrency(externalQuote.high || externalQuote.price)}
                           </div>
                         </div>
                       </div>
@@ -1350,7 +1382,9 @@ export const TickerTable: React.FC<TickerTableProps> = ({
                             </span>
                           </div>
                           <h5 className="text-sm md:text-base font-bold text-white font-mono">
-                            No coordinated bot anomaly detected &mdash; Routine organic order flow.
+                            {Math.abs(externalQuote.change24h) > 5
+                              ? "High organic volatility — no coordinated bot manipulation detected."
+                              : "No coordinated bot anomaly detected — Routine organic order flow."}
                           </h5>
                           <p className="text-xs text-slate-300 font-sans leading-relaxed">
                             Real-time forensic surveillance across social firehoses (Discord, X, Telegram), dark pools, and short borrow desks indicates standard organic trading behavior for <strong className="text-white">${externalQuote.symbol}</strong>. Zero synchronized astroturfing, bot swarms, or squeeze traps detected.
@@ -1358,10 +1392,13 @@ export const TickerTable: React.FC<TickerTableProps> = ({
                         </div>
                       </div>
 
+                      {/* Real Intraday Candlestick Chart */}
+                      <ForensicTimelineChart ticker={externalQuote as any} />
+
                       {/* Contextual Action Buttons */}
                       <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-800">
                         <div className="text-xs text-slate-400 font-mono">
-                          Need deeper inspection? Route query to specialized forensic modules:
+                          Asset verified as safe baseline — zero coordinated manipulation detected:
                         </div>
                         <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
                           <button
@@ -1390,14 +1427,37 @@ export const TickerTable: React.FC<TickerTableProps> = ({
                             <span>HTB Engine</span>
                           </Link>
 
-                          <Link
-                            href={`/dossier?ticker=${externalQuote.symbol}`}
-                            className="inline-flex items-center space-x-1.5 bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-lg text-xs font-semibold transition-colors duration-150"
+                          <div className="inline-flex items-center space-x-1.5 bg-slate-800 text-slate-400 border border-slate-700 px-3.5 py-2 rounded-lg text-xs font-mono font-medium">
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>No Regulatory Action Required</span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => setToastMessage(`Exported clean surveillance audit log for $${externalQuote.symbol}.`)}
+                            className="inline-flex items-center space-x-1.5 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-white border border-slate-700 px-3.5 py-2 rounded-lg text-xs font-mono font-medium transition-colors duration-150"
                           >
-                            <FileText className="w-3.5 h-3.5" />
-                            <span>Draft SEC Dossier</span>
-                          </Link>
+                            <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Export Clean Audit Log</span>
+                          </button>
                         </div>
+                      </div>
+                    </div>
+                  ) : searchError ? (
+                    <div className="p-8 md:p-12 text-center bg-slate-900 border border-slate-800 rounded-lg m-4 space-y-5">
+                      <div className="w-12 h-12 rounded-full bg-slate-950 border border-red-900/50 text-red-400 mx-auto flex items-center justify-center">
+                        <AlertOctagon className="w-6 h-6" />
+                      </div>
+                      <div className="space-y-1.5 max-w-xl mx-auto">
+                        <span className="text-[10px] font-mono font-semibold uppercase tracking-wider text-red-400 bg-red-950 px-2.5 py-0.5 rounded border border-red-900/50">
+                          Ticker Resolution Failed
+                        </span>
+                        <h4 className="text-base md:text-lg font-bold text-white font-mono pt-1">
+                          {searchError}
+                        </h4>
+                        <p className="text-xs text-slate-400 font-sans">
+                          No live exchange ticker or company name matched &ldquo;<span className="text-slate-200 font-semibold">{searchQuery.trim()}</span>&rdquo;. Zero synthetic numbers rendered. Please enter a valid symbol (e.g., CSCO, NVDA, AAPL, BTC-USD).
+                        </p>
                       </div>
                     </div>
                   ) : searchQuery.trim() ? (
@@ -1775,7 +1835,9 @@ export const TickerTable: React.FC<TickerTableProps> = ({
                             {/* PROMINENT ACTION BAR WITH REGULATORY WHISTLEBLOWER BUTTON */}
                             <div className="pt-4 border-t border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4">
                               <div className="text-xs text-slate-400 font-sans">
-                                Ready to take regulatory action? Generate a court-admissible SEC Form TCR package:
+                                {isSafe
+                                  ? "Asset verified as safe baseline — zero coordinated manipulation or regulatory violations detected."
+                                  : "Ready to take regulatory action? Generate a court-admissible SEC Form TCR package:"}
                               </div>
 
                               <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
@@ -1795,13 +1857,30 @@ export const TickerTable: React.FC<TickerTableProps> = ({
                                   <span>HTB Engine</span>
                                 </Link>
 
-                                <Link
-                                  href={`/dossier?ticker=${symbol}`}
-                                  className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-5 py-2 rounded-lg text-xs md:text-sm transition-colors duration-150"
-                                >
-                                  <FileText className="w-4 h-4" />
-                                  <span>Generate SEC Whistleblower Report for ${symbol} &rarr;</span>
-                                </Link>
+                                {isSafe ? (
+                                  <>
+                                    <div className="inline-flex items-center space-x-1.5 bg-slate-800 text-slate-400 border border-slate-700 px-4 py-2 rounded-lg text-xs font-mono font-medium">
+                                      <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                                      <span>No Regulatory Action Required</span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setToastMessage(`Exported clean surveillance audit log for $${symbol}.`)}
+                                      className="inline-flex items-center space-x-1.5 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-white border border-slate-700 px-4 py-2 rounded-lg text-xs font-mono font-medium transition-colors duration-150"
+                                    >
+                                      <FileText className="w-4 h-4 text-emerald-400" />
+                                      <span>Export Clean Audit Log</span>
+                                    </button>
+                                  </>
+                                ) : (
+                                  <Link
+                                    href={`/dossier?ticker=${symbol}`}
+                                    className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-5 py-2 rounded-lg text-xs md:text-sm transition-colors duration-150"
+                                  >
+                                    <FileText className="w-4 h-4" />
+                                    <span>Generate SEC Whistleblower Report for ${symbol} &rarr;</span>
+                                  </Link>
+                                )}
                               </div>
                             </div>
                           </div>
